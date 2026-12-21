@@ -12,6 +12,8 @@ class ClipSyncApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        System.loadLibrary("clipsync_mobile")
+        initPlatformVerifier(applicationContext)
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
@@ -28,6 +30,9 @@ class ClipSyncApp : Application() {
     }
 
     companion object {
+        @JvmStatic
+        private external fun initPlatformVerifier(context: android.content.Context)
+
         const val CHANNEL_ID = "clipsync-sync"
     }
 }

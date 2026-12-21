@@ -7,9 +7,11 @@ plugins {
 android {
     namespace = "dev.clipsync.app"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId = "dev.clipsync.app"
         minSdk = 26
+        ndk { abiFilters += "arm64-v8a" }
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.11"
@@ -28,6 +30,8 @@ android {
 }
 
 dependencies {
+    // Matches the Android verifier version in the core Cargo.lock.
+    implementation("org.rustls:rustls-platform-verifier:0.2.0")
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
@@ -35,5 +39,8 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("net.java.dev.jna:jna:5.15.0@aar")
+    // Override the older transitive native library with a 16 KiB-aligned build.
+
+    implementation("androidx.graphics:graphics-path:1.1.0")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 }

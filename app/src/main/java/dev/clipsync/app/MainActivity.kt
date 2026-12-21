@@ -37,6 +37,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,6 +94,26 @@ private fun ClipSyncScreen(app: ClipSyncApp) {
         Text("CLIPSYNC", color = Mint, fontFamily = FontFamily.Monospace, letterSpacing = 2.sp, fontSize = 13.sp)
         Text("Native clipboard", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
         Text(status, color = Color.White.copy(alpha = 0.65f), fontFamily = FontFamily.Monospace)
+
+        Button(
+            enabled = !busy,
+            onClick = {
+                busy = true
+                error = null
+                scope.launch {
+                    try {
+                        val response = withContext(Dispatchers.IO) { app.client.checkRelay() }
+                        status = "Relay reachable over HTTPS · HTTP $response"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        error = e.message ?: "Relay check failed"
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        ) { Text("Check relay") }
 
         if (code != null && room == null) {
             Column(
