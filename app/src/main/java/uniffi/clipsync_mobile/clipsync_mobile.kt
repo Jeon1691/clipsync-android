@@ -59,7 +59,7 @@ open class RustBuffer : Structure() {
     companion object {
         internal fun alloc(size: ULong = 0UL) = uniffiRustCall() { status ->
             // Note: need to convert the size to a `Long` value to make this work with JVM.
-            UniffiLib.INSTANCE.ffi_clipsync_mobile_rustbuffer_alloc(size.toLong(), status)
+            UniffiLib.ffi_clipsync_mobile_rustbuffer_alloc(size.toLong(), status)
         }.also {
             if(it.data == null) {
                throw RuntimeException("RustBuffer.alloc() returned null data pointer (size=${size})")
@@ -75,49 +75,15 @@ open class RustBuffer : Structure() {
         }
 
         internal fun free(buf: RustBuffer.ByValue) = uniffiRustCall() { status ->
-            UniffiLib.INSTANCE.ffi_clipsync_mobile_rustbuffer_free(buf, status)
+            UniffiLib.ffi_clipsync_mobile_rustbuffer_free(buf, status)
         }
     }
 
     @Suppress("TooGenericExceptionThrown")
     fun asByteBuffer() =
-        this.data?.getByteBuffer(0, this.len.toLong())?.also {
+        this.data?.getByteBuffer(0, this.len)?.also {
             it.order(ByteOrder.BIG_ENDIAN)
         }
-}
-
-/**
- * The equivalent of the `*mut RustBuffer` type.
- * Required for callbacks taking in an out pointer.
- *
- * Size is the sum of all values in the struct.
- *
- * @suppress
- */
-class RustBufferByReference : ByReference(16) {
-    /**
-     * Set the pointed-to `RustBuffer` to the given value.
-     */
-    fun setValue(value: RustBuffer.ByValue) {
-        // NOTE: The offsets are as they are in the C-like struct.
-        val pointer = getPointer()
-        pointer.setLong(0, value.capacity)
-        pointer.setLong(8, value.len)
-        pointer.setPointer(16, value.data)
-    }
-
-    /**
-     * Get a `RustBuffer.ByValue` from this reference.
-     */
-    fun getValue(): RustBuffer.ByValue {
-        val pointer = getPointer()
-        val value = RustBuffer.ByValue()
-        value.writeField("capacity", pointer.getLong(0))
-        value.writeField("len", pointer.getLong(8))
-        value.writeField("data", pointer.getLong(16))
-
-        return value
-    }
 }
 
 // This is a helper for safely passing byte references into the rust code.
@@ -132,6 +98,43 @@ internal open class ForeignBytes : Structure() {
     @JvmField var data: Pointer? = null
 
     class ByValue : ForeignBytes(), Structure.ByValue
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Only `lower` is valid — zero-copy byte buffers only flow foreign -> Rust,
+// and only in argument position. `lift`, `read`, `write`, and
+// `allocationSize` have no sound implementation here and all panic at
+// runtime. The `FfiConverter` interface is implemented so that the
+// compiler enforces the full method set (rather than relying on eyeball).
+//
+// The provided `ByteBuffer` MUST be direct — only direct buffers have a
+// stable native address that JNA can expose via `getDirectBufferPointer`.
+// The returned `ForeignBytes.ByValue` is only valid for the duration of
+// the FFI call; the Rust side treats it as a borrow.
+internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, ForeignBytes.ByValue> {
+    override fun lower(value: java.nio.ByteBuffer): ForeignBytes.ByValue {
+        require(value.isDirect) { "UniFFI zero-copy &[u8] requires a direct ByteBuffer. Use ByteBuffer.allocateDirect()." }
+        val remaining = value.remaining()
+        val fb = ForeignBytes.ByValue()
+        fb.len = remaining
+        // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
+        // and pass null. The Rust side treats (null, 0) as &[].
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)
+        return fb
+    }
+
+    override fun lift(value: ForeignBytes.ByValue): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+
+    override fun read(buf: java.nio.ByteBuffer): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun write(value: java.nio.ByteBuffer, buf: java.nio.ByteBuffer): Unit =
+        error("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun allocationSize(value: java.nio.ByteBuffer): ULong =
+        error("ByRef bytes have no RustBuffer allocation size: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 }
 /**
  * The FfiConverter interface handles converter types to and from the FFI
@@ -316,8 +319,9 @@ internal inline fun<T> uniffiTraitInterfaceCall(
     try {
         writeReturn(makeCall())
     } catch(e: kotlin.Exception) {
+        val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
         callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
-        callStatus.error_buf = FfiConverterString.lower(e.toString())
+        callStatus.error_buf = FfiConverterString.lower(err)
     }
 }
 
@@ -334,26 +338,39 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
             callStatus.code = UNIFFI_CALL_ERROR
             callStatus.error_buf = lowerError(e)
         } else {
+            val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
             callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
-            callStatus.error_buf = FfiConverterString.lower(e.toString())
+            callStatus.error_buf = FfiConverterString.lower(err)
         }
     }
 }
+// Initial value and increment amount for handles.
+// These ensure that Kotlin-generated handles always have the lowest bit set
+private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
+private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
+
 // Map handles to objects
 //
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
 internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-    private val counter = java.util.concurrent.atomic.AtomicLong(0)
+    // Start
+    private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
         get() = map.size
 
     // Insert a new object into the handle map and get a handle for it
     fun insert(obj: T): Long {
-        val handle = counter.getAndAdd(1)
+        val handle = counter.getAndAdd(UNIFFI_HANDLEMAP_DELTA)
         map.put(handle, obj)
         return handle
+    }
+
+    // Clone a handle, creating a new one
+    fun clone(handle: Long): Long {
+        val obj = map.get(handle) ?: throw InternalException("UniffiHandleMap.clone: Invalid handle")
+        return insert(obj)
     }
 
     // Get an object from the handle map
@@ -378,281 +395,260 @@ private fun findLibraryName(componentName: String): String {
     return "clipsync_mobile"
 }
 
-private inline fun <reified Lib : Library> loadIndirect(
-    componentName: String
-): Lib {
-    return Native.load<Lib>(findLibraryName(componentName), Lib::class.java)
-}
-
 // Define FFI callback types
 internal interface UniffiRustFutureContinuationCallback : com.sun.jna.Callback {
     fun callback(`data`: Long,`pollResult`: Byte,)
 }
-internal interface UniffiForeignFutureFree : com.sun.jna.Callback {
+internal interface UniffiForeignFutureDroppedCallback : com.sun.jna.Callback {
     fun callback(`handle`: Long,)
 }
 internal interface UniffiCallbackInterfaceFree : com.sun.jna.Callback {
     fun callback(`handle`: Long,)
 }
+internal interface UniffiCallbackInterfaceClone : com.sun.jna.Callback {
+    fun callback(`handle`: Long,)
+    : Long
+}
 @Structure.FieldOrder("handle", "free")
-internal open class UniffiForeignFuture(
+internal open class UniffiForeignFutureDroppedCallbackStruct(
     @JvmField internal var `handle`: Long = 0.toLong(),
-    @JvmField internal var `free`: UniffiForeignFutureFree? = null,
+    @JvmField internal var `free`: UniffiForeignFutureDroppedCallback? = null,
 ) : Structure() {
     class UniffiByValue(
         `handle`: Long = 0.toLong(),
-        `free`: UniffiForeignFutureFree? = null,
-    ): UniffiForeignFuture(`handle`,`free`,), Structure.ByValue
+        `free`: UniffiForeignFutureDroppedCallback? = null,
+    ): UniffiForeignFutureDroppedCallbackStruct(`handle`,`free`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFuture) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureDroppedCallbackStruct) {
         `handle` = other.`handle`
         `free` = other.`free`
     }
 
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU8(
+internal open class UniffiForeignFutureResultU8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU8(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU8(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU8 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU8.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU8.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI8(
+internal open class UniffiForeignFutureResultI8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI8(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI8(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI8 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI8.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI8.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU16(
+internal open class UniffiForeignFutureResultU16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU16(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU16(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU16 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU16.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU16.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI16(
+internal open class UniffiForeignFutureResultI16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI16(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI16(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI16 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI16.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI16.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU32(
+internal open class UniffiForeignFutureResultU32(
     @JvmField internal var `returnValue`: Int = 0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI32(
+internal open class UniffiForeignFutureResultI32(
     @JvmField internal var `returnValue`: Int = 0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU64(
+internal open class UniffiForeignFutureResultU64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI64(
+internal open class UniffiForeignFutureResultI64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructF32(
+internal open class UniffiForeignFutureResultF32(
     @JvmField internal var `returnValue`: Float = 0.0f,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Float = 0.0f,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructF32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultF32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructF32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteF32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructF32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructF64(
+internal open class UniffiForeignFutureResultF64(
     @JvmField internal var `returnValue`: Double = 0.0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Double = 0.0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructF64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultF64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructF64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteF64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructF64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructPointer(
-    @JvmField internal var `returnValue`: Pointer = Pointer.NULL,
-    @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-) : Structure() {
-    class UniffiByValue(
-        `returnValue`: Pointer = Pointer.NULL,
-        `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructPointer(`returnValue`,`callStatus`,), Structure.ByValue
-
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructPointer) {
-        `returnValue` = other.`returnValue`
-        `callStatus` = other.`callStatus`
-    }
-
-}
-internal interface UniffiForeignFutureCompletePointer : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructPointer.UniffiByValue,)
-}
-@Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructRustBuffer(
+internal open class UniffiForeignFutureResultRustBuffer(
     @JvmField internal var `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructRustBuffer) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultRustBuffer) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteRustBuffer : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructRustBuffer.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultRustBuffer.UniffiByValue,)
 }
 @Structure.FieldOrder("callStatus")
-internal open class UniffiForeignFutureStructVoid(
+internal open class UniffiForeignFutureResultVoid(
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructVoid(`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultVoid(`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructVoid) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultVoid) {
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
 internal interface UniffiCallbackInterfaceClipboardBridgeMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
@@ -669,329 +665,277 @@ internal interface UniffiCallbackInterfaceClipboardBridgeMethod3 : com.sun.jna.C
 internal interface UniffiCallbackInterfaceClipboardBridgeMethod4 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`title`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("readText", "writeText", "readImagePng", "writeImagePng", "notify", "uniffiFree")
+internal interface UniffiCallbackInterfaceSasVerifierMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`sas`: RustBuffer.ByValue,`peerDeviceName`: RustBuffer.ByValue,`fullProtection`: Byte,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceSasVerifierMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "readText", "writeText", "readImagePng", "writeImagePng", "notify")
 internal open class UniffiVTableCallbackInterfaceClipboardBridge(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
     @JvmField internal var `readText`: UniffiCallbackInterfaceClipboardBridgeMethod0? = null,
     @JvmField internal var `writeText`: UniffiCallbackInterfaceClipboardBridgeMethod1? = null,
     @JvmField internal var `readImagePng`: UniffiCallbackInterfaceClipboardBridgeMethod2? = null,
     @JvmField internal var `writeImagePng`: UniffiCallbackInterfaceClipboardBridgeMethod3? = null,
     @JvmField internal var `notify`: UniffiCallbackInterfaceClipboardBridgeMethod4? = null,
-    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
         `readText`: UniffiCallbackInterfaceClipboardBridgeMethod0? = null,
         `writeText`: UniffiCallbackInterfaceClipboardBridgeMethod1? = null,
         `readImagePng`: UniffiCallbackInterfaceClipboardBridgeMethod2? = null,
         `writeImagePng`: UniffiCallbackInterfaceClipboardBridgeMethod3? = null,
         `notify`: UniffiCallbackInterfaceClipboardBridgeMethod4? = null,
-        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceClipboardBridge(`readText`,`writeText`,`readImagePng`,`writeImagePng`,`notify`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceClipboardBridge(`uniffiFree`,`uniffiClone`,`readText`,`writeText`,`readImagePng`,`writeImagePng`,`notify`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceClipboardBridge) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
         `readText` = other.`readText`
         `writeText` = other.`writeText`
         `readImagePng` = other.`readImagePng`
         `writeImagePng` = other.`writeImagePng`
         `notify` = other.`notify`
-        `uniffiFree` = other.`uniffiFree`
     }
 
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// For large crates we prevent `MethodTooLargeException` (see #2340)
-// N.B. the name of the extension is very misleading, since it is 
-// rather `InterfaceTooLargeException`, caused by too many methods 
-// in the interface for large crates.
-//
-// By splitting the otherwise huge interface into two parts
-// * UniffiLib 
-// * IntegrityCheckingUniffiLib (this)
-// we allow for ~2x as many methods in the UniffiLib interface.
-// 
-// The `ffi_uniffi_contract_version` method and all checksum methods are put 
-// into `IntegrityCheckingUniffiLib` and these methods are called only once,
-// when the library is loaded.
-internal interface IntegrityCheckingUniffiLib : Library {
-    // Integrity check functions only
-    fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_create_room(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_join_room(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_start_sync(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_status(
-): Short
-fun uniffi_clipsync_mobile_checksum_constructor_clipsyncclient_new(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_text(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_text(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_image_png(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_image_png(
-): Short
-fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_notify(
-): Short
-fun ffi_clipsync_mobile_uniffi_contract_version(
-): Int
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "confirmSas", "sasCancelled")
+internal open class UniffiVTableCallbackInterfaceSasVerifier(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `confirmSas`: UniffiCallbackInterfaceSasVerifierMethod0? = null,
+    @JvmField internal var `sasCancelled`: UniffiCallbackInterfaceSasVerifierMethod1? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `confirmSas`: UniffiCallbackInterfaceSasVerifierMethod0? = null,
+        `sasCancelled`: UniffiCallbackInterfaceSasVerifierMethod1? = null,
+    ): UniffiVTableCallbackInterfaceSasVerifier(`uniffiFree`,`uniffiClone`,`confirmSas`,`sasCancelled`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceSasVerifier) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `confirmSas` = other.`confirmSas`
+        `sasCancelled` = other.`sasCancelled`
+    }
 
 }
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
-internal interface UniffiLib : Library {
-    companion object {
-        internal val INSTANCE: UniffiLib by lazy {
-            val componentName = "clipsync_mobile"
-            // For large crates we prevent `MethodTooLargeException` (see #2340)
-            // N.B. the name of the extension is very misleading, since it is 
-            // rather `InterfaceTooLargeException`, caused by too many methods 
-            // in the interface for large crates.
-            //
-            // By splitting the otherwise huge interface into two parts
-            // * UniffiLib (this)
-            // * IntegrityCheckingUniffiLib
-            // And all checksum methods are put into `IntegrityCheckingUniffiLib`
-            // we allow for ~2x as many methods in the UniffiLib interface.
-            // 
-            // Thus we first load the library with `loadIndirect` as `IntegrityCheckingUniffiLib`
-            // so that we can (optionally!) call `uniffiCheckApiChecksums`...
-            loadIndirect<IntegrityCheckingUniffiLib>(componentName)
-                .also { lib: IntegrityCheckingUniffiLib ->
-                    uniffiCheckContractApiVersion(lib)
-                    uniffiCheckApiChecksums(lib)
-                }
-            // ... and then we load the library as `UniffiLib`
-            // N.B. we cannot use `loadIndirect` once and then try to cast it to `UniffiLib`
-            // => results in `java.lang.ClassCastException: com.sun.proxy.$Proxy cannot be cast to ...`
-            // error. So we must call `loadIndirect` twice. For crates large enough
-            // to trigger this issue, the performance impact is negligible, running on
-            // a macOS M1 machine the `loadIndirect` call takes ~50ms.
-            val lib = loadIndirect<UniffiLib>(componentName)
-            // No need to check the contract version and checksums, since 
-            // we already did that with `IntegrityCheckingUniffiLib` above.
-            uniffiCallbackInterfaceClipboardBridge.register(lib)
-            // Loading of library with integrity check done.
-            lib
-        }
-        
-        // The Cleaner for the whole library
-        internal val CLEANER: UniffiCleaner by lazy {
-            UniffiCleaner.create()
-        }
+
+// For large crates we prevent `MethodTooLargeException` (see #2340)
+// N.B. the name of the extension is very misleading, since it is
+// rather `InterfaceTooLargeException`, caused by too many methods
+// in the interface for large crates.
+//
+// By splitting the otherwise huge interface into two parts
+// * UniffiLib (this)
+// * IntegrityCheckingUniffiLib
+// And all checksum methods are put into `IntegrityCheckingUniffiLib`
+// we allow for ~2x as many methods in the UniffiLib interface.
+//
+// Note: above all written when we used JNA's `loadIndirect` etc.
+// We now use JNA's "direct mapping" - unclear if same considerations apply exactly.
+internal object IntegrityCheckingUniffiLib {
+    init {
+        Native.register(IntegrityCheckingUniffiLib::class.java, findLibraryName(componentName = "clipsync_mobile"))
+        uniffiCheckContractApiVersion(this)
+        uniffiCheckApiChecksums(this)
     }
 
-    // FFI functions
-    fun uniffi_clipsync_mobile_fn_clone_clipsyncclient(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-): Pointer
-fun uniffi_clipsync_mobile_fn_free_clipsyncclient(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-): Unit
-fun uniffi_clipsync_mobile_fn_constructor_clipsyncclient_new(`dataDir`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`os`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-): Pointer
-fun uniffi_clipsync_mobile_fn_method_clipsyncclient_create_room(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun uniffi_clipsync_mobile_fn_method_clipsyncclient_join_room(`ptr`: Pointer,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun uniffi_clipsync_mobile_fn_method_clipsyncclient_start_sync(`ptr`: Pointer,`clipboard`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Unit
-fun uniffi_clipsync_mobile_fn_method_clipsyncclient_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun uniffi_clipsync_mobile_fn_init_callback_vtable_clipboardbridge(`vtable`: UniffiVTableCallbackInterfaceClipboardBridge,
-): Unit
-fun ffi_clipsync_mobile_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun ffi_clipsync_mobile_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun ffi_clipsync_mobile_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-): Unit
-fun ffi_clipsync_mobile_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun ffi_clipsync_mobile_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_u8(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_u8(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Byte
-fun ffi_clipsync_mobile_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_i8(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_i8(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Byte
-fun ffi_clipsync_mobile_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_u16(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_u16(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Short
-fun ffi_clipsync_mobile_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_i16(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_i16(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Short
-fun ffi_clipsync_mobile_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_u32(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_u32(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Int
-fun ffi_clipsync_mobile_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_i32(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_i32(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Int
-fun ffi_clipsync_mobile_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_u64(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_u64(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Long
-fun ffi_clipsync_mobile_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_i64(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_i64(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Long
-fun ffi_clipsync_mobile_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_f32(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_f32(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Float
-fun ffi_clipsync_mobile_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_f64(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_f64(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Double
-fun ffi_clipsync_mobile_rust_future_poll_pointer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_pointer(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_pointer(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_pointer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Pointer
-fun ffi_clipsync_mobile_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_rust_buffer(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_rust_buffer(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): RustBuffer.ByValue
-fun ffi_clipsync_mobile_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_cancel_void(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_free_void(`handle`: Long,
-): Unit
-fun ffi_clipsync_mobile_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-): Unit
+    internal fun ensureInitialized() = Unit
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_check_relay(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_create_room(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_create_room_verified(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_join_room(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_join_room_verified(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_start_sync(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipsyncclient_status(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_constructor_clipsyncclient_new(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_text(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_text(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_image_png(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_image_png(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_clipboardbridge_notify(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_sasverifier_confirm_sas(
+    ): Int
+    external fun uniffi_clipsync_mobile_checksum_method_sasverifier_sas_cancelled(
+    ): Int
+    external fun ffi_clipsync_mobile_uniffi_contract_version(
+    ): Int
+
+
+}
+
+internal object UniffiLib {
+
+    // The Cleaner for the whole library
+    internal val CLEANER: UniffiCleaner by lazy {
+        UniffiCleaner.create()
+    }
+
+
+    init {
+        Native.register(UniffiLib::class.java, findLibraryName(componentName = "clipsync_mobile"))
+        uniffiCallbackInterfaceClipboardBridge.register(this)
+        uniffiCallbackInterfaceSasVerifier.register(this)
+
+    }
+
+    internal fun ensureInitialized() = Unit
+    external fun uniffi_clipsync_mobile_fn_clone_clipsyncclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Long
+    external fun uniffi_clipsync_mobile_fn_free_clipsyncclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+    external fun uniffi_clipsync_mobile_fn_constructor_clipsyncclient_new(`dataDir`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`os`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): Long
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_check_relay(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Int
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_create_room(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_create_room_verified(`ptr`: Long,`verifier`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_join_room(`ptr`: Long,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_join_room_verified(`ptr`: Long,`code`: RustBuffer.ByValue,`verifier`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_start_sync(`ptr`: Long,`clipboard`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+    external fun uniffi_clipsync_mobile_fn_method_clipsyncclient_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_clipsync_mobile_fn_init_callback_vtable_clipboardbridge(`vtable`: UniffiVTableCallbackInterfaceClipboardBridge,
+    ): Unit
+    external fun uniffi_clipsync_mobile_fn_init_callback_vtable_sasverifier(`vtable`: UniffiVTableCallbackInterfaceSasVerifier,
+    ): Unit
+    external fun ffi_clipsync_mobile_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_clipsync_mobile_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_clipsync_mobile_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+    external fun ffi_clipsync_mobile_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_clipsync_mobile_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Int
+    external fun ffi_clipsync_mobile_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_i8(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_i8(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Byte
+    external fun ffi_clipsync_mobile_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Int
+    external fun ffi_clipsync_mobile_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_i16(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_i16(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Short
+    external fun ffi_clipsync_mobile_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Int
+    external fun ffi_clipsync_mobile_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Int
+    external fun ffi_clipsync_mobile_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Long
+    external fun ffi_clipsync_mobile_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_i64(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_i64(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Long
+    external fun ffi_clipsync_mobile_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_f32(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_f32(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Float
+    external fun ffi_clipsync_mobile_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_f64(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_f64(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Double
+    external fun ffi_clipsync_mobile_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_rust_buffer(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_rust_buffer(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_clipsync_mobile_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_cancel_void(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_free_void(`handle`: Long,
+    ): Unit
+    external fun ffi_clipsync_mobile_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+
 
 }
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
     // Get the bindings contract version from our ComponentInterface
-    val bindings_contract_version = 29
+    val bindings_contract_version = 30
     // Get the scaffolding contract version by calling the into the dylib
     val scaffolding_contract_version = lib.ffi_clipsync_mobile_uniffi_contract_version()
     if (bindings_contract_version != scaffolding_contract_version) {
@@ -1000,34 +944,49 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_create_room() != 60930.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_check_relay() and 0xFFFF) != 11627) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_join_room() != 21047.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_create_room() and 0xFFFF) != 23006) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_start_sync() != 10648.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_create_room_verified() and 0xFFFF) != 2682) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_status() != 45055.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_join_room() and 0xFFFF) != 57757) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_constructor_clipsyncclient_new() != 38362.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_join_room_verified() and 0xFFFF) != 10376) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_text() != 57325.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_start_sync() and 0xFFFF) != 18014) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_text() != 51528.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipsyncclient_status() and 0xFFFF) != 40495) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_image_png() != 11237.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_constructor_clipsyncclient_new() and 0xFFFF) != 57250) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_image_png() != 36286.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_text() and 0xFFFF) != 51007) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_notify() != 13108.toShort()) {
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_text() and 0xFFFF) != 39057) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_read_image_png() and 0xFFFF) != 45706) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_write_image_png() and 0xFFFF) != 51916) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_clipsync_mobile_checksum_method_clipboardbridge_notify() and 0xFFFF) != 36446) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_clipsync_mobile_checksum_method_sasverifier_confirm_sas() and 0xFFFF) != 45869) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_clipsync_mobile_checksum_method_sasverifier_sas_cancelled() and 0xFFFF) != 3094) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1036,7 +995,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
  * @suppress
  */
 public fun uniffiEnsureInitialized() {
-    UniffiLib.INSTANCE
+    // Call arbitrary methods on IntegrityCheckingUniffiLib and UniffiLib to ensure that
+    // their init blocks run. This ensures initialization across crates works as expected.
+    IntegrityCheckingUniffiLib.ensureInitialized()
+    UniffiLib.ensureInitialized()
 }
 
 // Async support
@@ -1102,12 +1064,23 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
         }
     }
 
-/** 
+/**
+ * Placeholder object used to signal that we're constructing an interface with a FFI handle.
+ *
+ * This is the first argument for interface constructors that input a raw handle. It exists is that
+ * so we can avoid signature conflicts when an interface has a regular constructor than inputs a
+ * Long.
+ *
+ * @suppress
+ * */
+object UniffiWithHandle
+
+/**
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
  * */
-object NoPointer// Magic number for the Rust proxy to call using the same mechanism as every other method,
+object NoHandle// Magic number for the Rust proxy to call using the same mechanism as every other method,
 // to free the callback once it's dropped by Rust.
 internal const val IDX_CALLBACK_FREE = 0
 // Callback return codes
@@ -1207,6 +1180,56 @@ private class JavaLangRefCleanable(
 /**
  * @suppress
  */
+public object FfiConverterUShort: FfiConverter<UShort, Short> {
+    override fun lift(value: Short): UShort {
+        return value.toUShort()
+    }
+
+    fun lift(value: Int): UShort {
+        return value.toUShort()
+    }
+
+    override fun read(buf: ByteBuffer): UShort {
+        return lift(buf.getShort())
+    }
+
+    override fun lower(value: UShort): Short {
+        return value.toShort()
+    }
+
+    override fun allocationSize(value: UShort) = 2UL
+
+    override fun write(value: UShort, buf: ByteBuffer) {
+        buf.putShort(value.toShort())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
+    override fun lift(value: Byte): Boolean {
+        return value.toInt() != 0
+    }
+
+    override fun read(buf: ByteBuffer): Boolean {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: Boolean): Byte {
+        return if (value) 1.toByte() else 0.toByte()
+    }
+
+    override fun allocationSize(value: Boolean) = 1UL
+
+    override fun write(value: Boolean, buf: ByteBuffer) {
+        buf.put(lower(value))
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     // Note: we don't inherit from FfiConverterRustBuffer, because we use a
     // special encoding when lowering/lifting.  We can use `RustBuffer.len` to
@@ -1281,21 +1304,18 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 }
 
 
-// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// This template implements a class for working with a Rust struct via a handle
 // to the live Rust struct on the other side of the FFI.
-//
-// Each instance implements core operations for working with the Rust `Arc<T>` and the
-// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
 //
 // There's some subtlety here, because we have to be careful not to operate on a Rust
 // struct after it has been dropped, and because we must expose a public API for freeing
 // theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
 //
-//   * Each instance holds an opaque pointer to the underlying Rust struct.
-//     Method calls need to read this pointer from the object's state and pass it in to
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
 //     the Rust FFI.
 //
-//   * When an instance is no longer needed, its pointer should be passed to a
+//   * When an instance is no longer needed, its handle should be passed to a
 //     special destructor function provided by the Rust FFI, which will drop the
 //     underlying Rust struct.
 //
@@ -1320,13 +1340,13 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 //      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
 //         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
 //
-// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// If we try to implement this with mutual exclusion on access to the handle, there is the
 // possibility of a race between a method call and a concurrent call to `destroy`:
 //
-//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
-//      before it can pass the pointer over the FFI to Rust.
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
 //    * Thread B calls `destroy` and frees the underlying Rust struct.
-//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
 //      a use-after-free.
 //
 // One possible solution would be to use a `ReadWriteLock`, with each method call taking
@@ -1380,49 +1400,93 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 public interface ClipSyncClientInterface {
-    
+
+    /**
+     * Validate the configured relay without pairing or sending clipboard data.
+     */
+    fun `checkRelay`(): kotlin.UShort
+
+    /**
+     * Kept for existing apps. Pairs without comparing verification codes,
+     * so it cannot detect a malicious relay or a guessed code. New apps
+     * should call `create_room_verified`.
+     */
     fun `createRoom`(): PairingOffer
-    
+
+    /**
+     * Like `create_room`, but the pairing commits only after `verifier`
+     * confirms that both devices show the same verification code.
+     */
+    fun `createRoomVerified`(`verifier`: SasVerifier): PairingOffer
+
+    /**
+     * Kept for existing apps. Pairs without comparing verification codes,
+     * so it cannot detect a malicious relay or a guessed code. New apps
+     * should call `join_room_verified`.
+     */
     fun `joinRoom`(`code`: kotlin.String): kotlin.String
-    
+
+    /**
+     * Like `join_room`, but the pairing commits only after `verifier`
+     * confirms that both devices show the same verification code. A
+     * rejected code returns an error and stores nothing.
+     */
+    fun `joinRoomVerified`(`code`: kotlin.String, `verifier`: SasVerifier): kotlin.String
+
     fun `startSync`(`clipboard`: ClipboardBridge)
-    
+
     fun `status`(): MobileStatus
-    
+
     companion object
 }
 
 open class ClipSyncClient: Disposable, AutoCloseable, ClipSyncClientInterface
 {
 
-    constructor(pointer: Pointer) {
-        this.pointer = pointer
-        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
     }
 
     /**
+     * @suppress
+     *
      * This constructor can be used to instantiate a fake object. Only used for tests. Any
      * attempt to actually use an object constructed this way will fail as there is no
      * connected Rust object.
      */
     @Suppress("UNUSED_PARAMETER")
-    constructor(noPointer: NoPointer) {
-        this.pointer = null
-        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
     }
     constructor(`dataDir`: kotlin.String, `relayUrl`: kotlin.String, `os`: kotlin.String, `deviceName`: kotlin.String) :
-        this(
+        this(UniffiWithHandle,
     uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_constructor_clipsyncclient_new(
-        FfiConverterString.lower(`dataDir`),FfiConverterString.lower(`relayUrl`),FfiConverterString.lower(`os`),FfiConverterString.lower(`deviceName`),_status)
+    UniffiLib.uniffi_clipsync_mobile_fn_constructor_clipsyncclient_new(
+
+
+        FfiConverterString.lower(`dataDir`),
+        FfiConverterString.lower(`relayUrl`),
+        FfiConverterString.lower(`os`),
+        FfiConverterString.lower(`deviceName`),_status)
 }
     )
 
-    protected val pointer: Pointer?
-    protected val cleanable: UniffiCleaner.Cleanable
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
 
     private val wasDestroyed = AtomicBoolean(false)
     private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
 
     override fun destroy() {
         // Only allow a single call to this method.
@@ -1430,7 +1494,7 @@ open class ClipSyncClient: Disposable, AutoCloseable, ClipSyncClientInterface
         if (this.wasDestroyed.compareAndSet(false, true)) {
             // This decrement always matches the initial count of 1 given at creation time.
             if (this.callCounter.decrementAndGet() == 0L) {
-                cleanable.clean()
+                cleanable?.clean()
             }
         }
     }
@@ -1440,7 +1504,7 @@ open class ClipSyncClient: Disposable, AutoCloseable, ClipSyncClientInterface
         this.destroy()
     }
 
-    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
         // Check and increment the call counter, to keep the object alive.
         // This needs a compare-and-set retry loop in case of concurrent updates.
         do {
@@ -1452,132 +1516,224 @@ open class ClipSyncClient: Disposable, AutoCloseable, ClipSyncClientInterface
                 throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
             }
         } while (! this.callCounter.compareAndSet(c, c + 1L))
-        // Now we can safely do the method call without the pointer being freed concurrently.
+        // Now we can safely do the method call without the handle being freed concurrently.
         try {
-            return block(this.uniffiClonePointer())
+            return block(this.uniffiCloneHandle())
         } finally {
             // This decrement always matches the increment we performed above.
             if (this.callCounter.decrementAndGet() == 0L) {
-                cleanable.clean()
+                cleanable?.clean()
             }
         }
     }
 
     // Use a static inner class instead of a closure so as not to accidentally
     // capture `this` as part of the cleanable's action.
-    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
         override fun run() {
-            pointer?.let { ptr ->
-                uniffiRustCall { status ->
-                    UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_free_clipsyncclient(ptr, status)
-                }
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_clipsync_mobile_fn_free_clipsyncclient(handle, status)
             }
         }
     }
 
-    fun uniffiClonePointer(): Pointer {
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
         return uniffiRustCall() { status ->
-            UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_clone_clipsyncclient(pointer!!, status)
+            UniffiLib.uniffi_clipsync_mobile_fn_clone_clipsyncclient(handle, status)
         }
     }
 
-    
+
+    /**
+     * Validate the configured relay without pairing or sending clipboard data.
+     */
+    @Throws(MobileException::class)override fun `checkRelay`(): kotlin.UShort {
+            return FfiConverterUShort.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_check_relay(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Kept for existing apps. Pairs without comparing verification codes,
+     * so it cannot detect a malicious relay or a guessed code. New apps
+     * should call `create_room_verified`.
+     */
     @Throws(MobileException::class)override fun `createRoom`(): PairingOffer {
             return FfiConverterTypePairingOffer.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_method_clipsyncclient_create_room(
-        it, _status)
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_create_room(
+        it,
+        _status)
 }
     }
     )
     }
-    
 
-    
+
+
+    /**
+     * Like `create_room`, but the pairing commits only after `verifier`
+     * confirms that both devices show the same verification code.
+     */
+    @Throws(MobileException::class)override fun `createRoomVerified`(`verifier`: SasVerifier): PairingOffer {
+            return FfiConverterTypePairingOffer.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_create_room_verified(
+        it,
+
+        FfiConverterTypeSasVerifier.lower(`verifier`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Kept for existing apps. Pairs without comparing verification codes,
+     * so it cannot detect a malicious relay or a guessed code. New apps
+     * should call `join_room_verified`.
+     */
     @Throws(MobileException::class)override fun `joinRoom`(`code`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_method_clipsyncclient_join_room(
-        it, FfiConverterString.lower(`code`),_status)
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_join_room(
+        it,
+
+        FfiConverterString.lower(`code`),_status)
 }
     }
     )
     }
-    
 
-    
-    @Throws(MobileException::class)override fun `startSync`(`clipboard`: ClipboardBridge)
-        = 
-    callWithPointer {
+
+
+    /**
+     * Like `join_room`, but the pairing commits only after `verifier`
+     * confirms that both devices show the same verification code. A
+     * rejected code returns an error and stores nothing.
+     */
+    @Throws(MobileException::class)override fun `joinRoomVerified`(`code`: kotlin.String, `verifier`: SasVerifier): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
     uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_method_clipsyncclient_start_sync(
-        it, FfiConverterTypeClipboardBridge.lower(`clipboard`),_status)
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_join_room_verified(
+        it,
+
+        FfiConverterString.lower(`code`),
+        FfiConverterTypeSasVerifier.lower(`verifier`),_status)
 }
     }
-    
-    
+    )
+    }
 
-    
+
+
+    @Throws(MobileException::class)override fun `startSync`(`clipboard`: ClipboardBridge)
+        =
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_start_sync(
+        it,
+
+        FfiConverterTypeClipboardBridge.lower(`clipboard`),_status)
+}
+    }
+
+
+
+
     @Throws(MobileException::class)override fun `status`(): MobileStatus {
             return FfiConverterTypeMobileStatus.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.INSTANCE.uniffi_clipsync_mobile_fn_method_clipsyncclient_status(
-        it, _status)
+    UniffiLib.uniffi_clipsync_mobile_fn_method_clipsyncclient_status(
+        it,
+        _status)
 }
     }
     )
     }
-    
 
-    
 
-    
-    
+
+
+
+
+
+
+
+    /**
+     * @suppress
+     */
     companion object
-    
+
 }
+
 
 /**
  * @suppress
  */
-public object FfiConverterTypeClipSyncClient: FfiConverter<ClipSyncClient, Pointer> {
-
-    override fun lower(value: ClipSyncClient): Pointer {
-        return value.uniffiClonePointer()
+public object FfiConverterTypeClipSyncClient: FfiConverter<ClipSyncClient, Long> {
+    override fun lower(value: ClipSyncClient): Long {
+        return value.uniffiCloneHandle()
     }
 
-    override fun lift(value: Pointer): ClipSyncClient {
-        return ClipSyncClient(value)
+    override fun lift(value: Long): ClipSyncClient {
+        return ClipSyncClient(UniffiWithHandle, value)
     }
 
     override fun read(buf: ByteBuffer): ClipSyncClient {
-        // The Rust code always writes pointers as 8 bytes, and will
-        // fail to compile if they don't fit.
-        return lift(Pointer(buf.getLong()))
+        return lift(buf.getLong())
     }
 
     override fun allocationSize(value: ClipSyncClient) = 8UL
 
     override fun write(value: ClipSyncClient, buf: ByteBuffer) {
-        // The Rust code always expects pointers written as 8 bytes,
-        // and will fail to compile if they don't fit.
-        buf.putLong(Pointer.nativeValue(lower(value)))
+        buf.putLong(lower(value))
     }
 }
 
 
 
 data class MobileStatus (
-    var `deviceId`: kotlin.String, 
-    var `fingerprint`: kotlin.String, 
-    var `roomId`: kotlin.String?, 
-    var `relayUrl`: kotlin.String, 
+    var `deviceId`: kotlin.String
+    ,
+    var `fingerprint`: kotlin.String
+    ,
+    var `roomId`: kotlin.String?
+    ,
+    var `relayUrl`: kotlin.String
+    ,
     var `os`: kotlin.String
-) {
-    
+
+){
+
+
+
+
+
     companion object
 }
 
@@ -1615,11 +1771,18 @@ public object FfiConverterTypeMobileStatus: FfiConverterRustBuffer<MobileStatus>
 
 
 data class PairingOffer (
-    var `pairingCode`: kotlin.String, 
-    var `roomId`: kotlin.String, 
+    var `pairingCode`: kotlin.String
+    ,
+    var `roomId`: kotlin.String
+    ,
     var `expiresAt`: kotlin.String
-) {
-    
+
+){
+
+
+
+
+
     companion object
 }
 
@@ -1653,21 +1816,24 @@ public object FfiConverterTypePairingOffer: FfiConverterRustBuffer<PairingOffer>
 
 
 sealed class MobileException: kotlin.Exception() {
-    
+
     class Message(
-        
+
         val v1: kotlin.String
         ) : MobileException() {
         override val message
             get() = "v1=${ v1 }"
     }
-    
+
+
+
+
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<MobileException> {
         override fun lift(error_buf: RustBuffer.ByValue): MobileException = FfiConverterTypeMobileError.lift(error_buf)
     }
 
-    
+
 }
 
 /**
@@ -1675,7 +1841,7 @@ sealed class MobileException: kotlin.Exception() {
  */
 public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileException> {
     override fun read(buf: ByteBuffer): MobileException {
-        
+
 
         return when(buf.getInt()) {
             1 -> MobileException.Message(
@@ -1712,17 +1878,17 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
 
 
 public interface ClipboardBridge {
-    
+
     fun `readText`(): kotlin.String?
-    
+
     fun `writeText`(`text`: kotlin.String)
-    
+
     fun `readImagePng`(): kotlin.ByteArray?
-    
+
     fun `writeImagePng`(`png`: kotlin.ByteArray)
-    
+
     fun `notify`(`title`: kotlin.String, `body`: kotlin.String)
-    
+
     companion object
 }
 
@@ -1796,13 +1962,20 @@ internal object uniffiCallbackInterfaceClipboardBridge {
         }
     }
 
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeClipboardBridge.handleMap.clone(handle)
+        }
+    }
+
     internal var vtable = UniffiVTableCallbackInterfaceClipboardBridge.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
         `readText`,
         `writeText`,
         `readImagePng`,
         `writeImagePng`,
         `notify`,
-        uniffiFree,
     )
 
     // Registers the foreign callback with the Rust side.
@@ -1818,6 +1991,109 @@ internal object uniffiCallbackInterfaceClipboardBridge {
  * @suppress
  */
 public object FfiConverterTypeClipboardBridge: FfiConverterCallbackInterface<ClipboardBridge>()
+
+
+
+
+
+/**
+ * Native hook that shows the pairing verification code (SAS).
+ *
+ * ClipSync calls `confirm_sas` once per pairing, on a background thread,
+ * after key confirmation and before anything is sent to the peer or stored.
+ * Show `sas` (for example grouped as `482 913`) together with
+ * `peer_device_name`, ask the user whether the other device shows the same
+ * code, block until they answer, and return `true` only if it matches.
+ *
+ * `peer_device_name` is chosen by the relay and not authenticated, and is
+ * fixed before SPAKE2 starts. It arrives with control, bidi, blank and
+ * invisible characters escaped and at most `MAX_PEER_NAME_COLUMNS` terminal
+ * columns wide; still show it in its own text element, never in the same
+ * string as `sas`.
+ *
+ * `full_protection` says whether this device ran the commitment round that
+ * keeps a relay from searching for matching codes. Show it with the code:
+ * "full protection" when true, "reduced protection" otherwise. A match is
+ * trustworthy only when both devices show full protection; tell the user
+ * so when it is false.
+ * Returning `false` aborts the pairing and stores nothing.
+ *
+ * If the pairing ends first (deadline, the other device rejected, relay
+ * error), ClipSync calls `sas_cancelled`. Dismiss the dialog then, and let
+ * the pending `confirm_sas` return; its answer is ignored. `sas_cancelled`
+ * must not block.
+ */
+public interface SasVerifier {
+
+    fun `confirmSas`(`sas`: kotlin.String, `peerDeviceName`: kotlin.String, `fullProtection`: kotlin.Boolean): kotlin.Boolean
+
+    fun `sasCancelled`()
+
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceSasVerifier {
+    internal object `confirmSas`: UniffiCallbackInterfaceSasVerifierMethod0 {
+        override fun callback(`uniffiHandle`: Long,`sas`: RustBuffer.ByValue,`peerDeviceName`: RustBuffer.ByValue,`fullProtection`: Byte,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSasVerifier.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`confirmSas`(
+                    FfiConverterString.lift(`sas`),
+                    FfiConverterString.lift(`peerDeviceName`),
+                    FfiConverterBoolean.lift(`fullProtection`),
+                )
+            }
+            val writeReturn = { value: kotlin.Boolean -> uniffiOutReturn.setValue(FfiConverterBoolean.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `sasCancelled`: UniffiCallbackInterfaceSasVerifierMethod1 {
+        override fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSasVerifier.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`sasCancelled`(
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeSasVerifier.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeSasVerifier.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceSasVerifier.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `confirmSas`,
+        `sasCancelled`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_clipsync_mobile_fn_init_callback_vtable_sasverifier(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeSasVerifier: FfiConverterCallbackInterface<SasVerifier>()
 
 
 
